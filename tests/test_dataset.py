@@ -14,6 +14,9 @@ from operator_pde.dataset import DatasetConfig, generate_dataset
         ("poisson1d", ("x",), ("source",), False),
         ("heat1d", ("x",), ("initial", "diffusivity"), True),
         ("burgers1d", ("x",), ("initial", "viscosity"), True),
+        ("advection1d", ("x",), ("initial", "velocity"), True),
+        ("wave1d", ("x",), ("displacement", "velocity", "wave_speed"), True),
+        ("poisson2d", ("y", "x"), ("source",), False),
         ("darcy2d", ("y", "x"), ("permeability", "source"), False),
         (
             "reaction_diffusion2d",
@@ -21,6 +24,7 @@ from operator_pde.dataset import DatasetConfig, generate_dataset
             ("initial", "diffusivity", "reaction_rate"),
             True,
         ),
+        ("allen_cahn2d", ("y", "x"), ("initial", "diffusivity", "reaction_rate"), True),
     ],
 )
 def test_dataset_schema_and_operator_inputs(tmp_path, equation, spatial_axes, channels, temporal):
@@ -44,6 +48,9 @@ def test_dataset_schema_and_operator_inputs(tmp_path, equation, spatial_axes, ch
 
         assert dataset.attrs["schema_version"] == 1
         assert dataset.attrs["equation"] == equation
+        assert dataset.attrs["boundary"] == ("periodic" if temporal else "zero_dirichlet")
+        placement = "cell_centers" if equation in {"burgers1d", "advection1d"} else "nodes"
+        assert dataset.attrs["grid_placement"] == placement
         assert tuple(json.loads(dataset.attrs["input_channels_json"])) == channels
         assert tuple(json.loads(dataset.attrs["input_axes_json"])[-len(spatial_axes) :]) == spatial_axes
         assert tuple(json.loads(dataset.attrs["target_axes_json"])[-len(spatial_axes) :]) == spatial_axes
@@ -58,25 +65,52 @@ def test_dataset_schema_and_operator_inputs(tmp_path, equation, spatial_axes, ch
             np.testing.assert_allclose(dataset["grid/t"][:], np.linspace(0, config.t_final, config.snapshots))
             np.testing.assert_array_equal(targets[:, 0, 0], inputs[:, 0])
             assert not np.array_equal(targets[:, -1, 0], inputs[:, 0])
-            flat_parameters = inputs[:, 1:].reshape(config.samples, len(channels) - 1, -1)
+            first_scalar_input = 2 if equation == "wave1d" else 1
+            scalar_inputs = inputs[:, first_scalar_input:]
+            flat_parameters = scalar_inputs.reshape(config.samples, scalar_inputs.shape[1], -1)
             np.testing.assert_array_equal(
                 flat_parameters, np.broadcast_to(flat_parameters[..., :1], flat_parameters.shape)
             )
-            assert np.all(flat_parameters > 0)
+            if equation == "advection1d":
+                assert np.all(flat_parameters != 0)
+                assert np.any(flat_parameters > 0) and np.any(flat_parameters < 0)
+            else:
+                assert np.all(flat_parameters > 0)
         else:
             assert "t" not in dataset["grid"]
             np.testing.assert_array_equal(targets[..., 0], 0)
             np.testing.assert_array_equal(targets[..., -1], 0)
+            if "y" in spatial_axes:
+                np.testing.assert_array_equal(targets[..., 0, :], 0)
+                np.testing.assert_array_equal(targets[..., -1, :], 0)
 
         if equation == "darcy2d":
             assert np.all(inputs[:, 0] > 0)
-            np.testing.assert_array_equal(targets[..., 0, :], 0)
-            np.testing.assert_array_equal(targets[..., -1, :], 0)
         elif equation == "reaction_diffusion2d":
             assert np.all((0 <= targets) & (targets <= 1))
-        elif equation == "burgers1d":
+        elif equation == "allen_cahn2d":
+            assert np.all((-1 <= targets) & (targets <= 1))
+        elif equation in {"burgers1d", "advection1d"}:
             means = targets[:, :, 0].mean(axis=-1, dtype=np.float64)
             np.testing.assert_allclose(means, np.broadcast_to(means[:, :1], means.shape), atol=2e-7)
+        elif equation == "wave1d":
+            velocity = inputs[:, 1]
+            assert np.all(velocity.std(axis=-1) > 0)
+            times = dataset["grid/t"][:]
+            initial_mean = inputs[:, 0].mean(axis=-1, dtype=np.float64)
+            velocity_mean = velocity.mean(axis=-1, dtype=np.float64)
+            expected_means = initial_mean[:, None] + velocity_mean[:, None] * times
+            np.testing.assert_allclose(
+                targets[:, :, 0].mean(axis=-1, dtype=np.float64), expected_means, atol=2e-7
+            )
+        elif equation == "poisson2d":
+            dx = dataset["grid/x"][1] - dataset["grid/x"][0]
+            dy = dataset["grid/y"][1] - dataset["grid/y"][0]
+            solution = targets[:, 0].astype(np.float64)
+            center = solution[:, 1:-1, 1:-1]
+            dxx = (solution[:, 1:-1, :-2] - 2 * center + solution[:, 1:-1, 2:]) / dx**2
+            dyy = (solution[:, :-2, 1:-1] - 2 * center + solution[:, 2:, 1:-1]) / dy**2
+            np.testing.assert_allclose(-(dxx + dyy), inputs[:, 0, 1:-1, 1:-1], atol=5e-6)
 
 
 def test_seed_reproduces_data_and_disjoint_splits(tmp_path):
@@ -131,7 +165,7 @@ def test_solver_failure_discards_unfinished_dataset(tmp_path, monkeypatch):
     def fail_solver(*args):
         raise FloatingPointError("solver failure")
 
-    monkeypatch.setattr(dataset_module, "solve_poisson", fail_solver)
+    monkeypatch.setattr(dataset_module, "solve_poisson_1d", fail_solver)
     with pytest.raises(FloatingPointError, match="solver failure"):
         generate_dataset(config, path)
     assert list(tmp_path.iterdir()) == []

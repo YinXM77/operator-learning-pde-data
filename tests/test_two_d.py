@@ -1,7 +1,38 @@
 import numpy as np
 import pytest
 
-from operator_pde.two_d import solve_darcy, solve_reaction_diffusion
+from operator_pde.two_d import solve_allen_cahn, solve_darcy, solve_poisson, solve_reaction_diffusion
+
+
+def test_poisson_solves_the_five_point_system_on_a_rectangular_grid():
+    nx, ny = 14, 17
+    x = np.linspace(0.0, 2.0, nx)
+    y = np.linspace(0.0, 1.5, ny)
+    xx, yy = np.meshgrid(x, y)
+    source = np.sin(7.0 * xx) * np.cos(3.0 * yy) + 0.4
+    dx, dy = x[1], y[1]
+
+    solution = solve_poisson(source, dx, dy)
+    interior = solution[1:-1, 1:-1]
+    derivative_x = (solution[1:-1, :-2] + solution[1:-1, 2:] - 2.0 * interior) / dx**2
+    derivative_y = (solution[:-2, 1:-1] + solution[2:, 1:-1] - 2.0 * interior) / dy**2
+    np.testing.assert_allclose(-(derivative_x + derivative_y), source[1:-1, 1:-1], atol=1e-13)
+    np.testing.assert_array_equal(solution[[0, -1], :], 0.0)
+    np.testing.assert_array_equal(solution[:, [0, -1]], 0.0)
+
+
+def test_poisson_converges_at_second_order_with_a_manufactured_solution():
+    errors = []
+    for nx, ny in ((17, 13), (33, 25)):
+        x = np.linspace(0.0, 2.0, nx)
+        y = np.linspace(0.0, 1.5, ny)
+        xx, yy = np.meshgrid(x, y)
+        kx, ky = np.pi / x[-1], 2.0 * np.pi / y[-1]
+        exact = np.sin(kx * xx) * np.sin(ky * yy)
+        source = (kx**2 + ky**2) * exact
+        errors.append(np.max(np.abs(solve_poisson(source, x[1], y[1]) - exact)))
+
+    assert errors[0] / errors[1] > 3.8
 
 
 def test_darcy_converges_at_second_order_on_a_rectangular_grid():
@@ -89,6 +120,35 @@ def test_reaction_diffusion_splitting_has_second_order_temporal_accuracy():
     assert coarse_error / fine_error > 3.7
 
 
+def test_allen_cahn_matches_exact_reaction_for_signed_fields():
+    initial = np.tile([-1.0, -0.4, 0.0, 0.2, 1.0], (3, 1))
+    times = np.array([0.0, 0.07, 0.23])
+    reaction_rate = 2.1
+
+    trajectory = solve_allen_cahn(initial, 0.1, 0.2, times, 0.0, reaction_rate)
+
+    factor = np.exp(-2.0 * reaction_rate * times)[:, None, None]
+    expected = initial / np.sqrt(initial**2 + (1.0 - initial**2) * factor)
+    np.testing.assert_allclose(trajectory, expected, rtol=0.0, atol=1e-14)
+
+
+def test_allen_cahn_splitting_converges_and_preserves_bounds():
+    nx, ny = 16, 11
+    xx, yy = np.meshgrid(np.arange(nx) / nx, np.arange(ny) / ny)
+    initial = 0.15 + 0.85 * np.cos(2 * np.pi * xx) * np.cos(4 * np.pi * yy)
+    params = (initial, 1 / nx, 1 / ny, [0.0, 0.2, 0.4], 0.03, 3.5)
+
+    reference = solve_allen_cahn(*params, max_step=0.00078125)
+    coarse = solve_allen_cahn(*params, max_step=0.05)
+    fine = solve_allen_cahn(*params, max_step=0.025)
+
+    np.testing.assert_array_equal(fine[0], initial)
+    assert np.all(np.abs(fine) <= 1.0)
+    coarse_error = np.max(np.abs(coarse - reference))
+    fine_error = np.max(np.abs(fine - reference))
+    assert coarse_error / fine_error > 3.7
+
+
 def test_two_dimensional_solvers_reject_invalid_inputs():
     grid = np.ones((4, 5))
     with pytest.raises(ValueError, match="strictly positive"):
@@ -99,3 +159,7 @@ def test_two_dimensional_solvers_reject_invalid_inputs():
         solve_reaction_diffusion(grid, 0.1, 0.1, [0.0, 0.1, 0.1], 0.1, 1.0)
     with pytest.raises(ValueError, match="initial must lie"):
         solve_reaction_diffusion(grid + 0.1, 0.1, 0.1, [0.0, 0.1], 0.1, 1.0)
+    with pytest.raises(ValueError, match="at least 3 points"):
+        solve_poisson(grid[:2], 0.1, 0.1)
+    with pytest.raises(ValueError, match=r"initial must lie in \[-1, 1\]"):
+        solve_allen_cahn(-1.1 * grid, 0.1, 0.1, [0.0, 0.1], 0.1, 1.0)

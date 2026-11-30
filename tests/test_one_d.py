@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from operator_pde.one_d import solve_burgers, solve_heat, solve_poisson
+from operator_pde.one_d import solve_advection, solve_burgers, solve_heat, solve_poisson, solve_wave
 
 
 def test_poisson_zero_boundaries_and_second_order_convergence():
@@ -84,3 +84,61 @@ def test_time_dependent_solvers_reject_invalid_inputs(solver):
         solver(initial, 0.0, [0.0], 0.1)
     with pytest.raises(ValueError, match="nonnegative"):
         solver(initial, 0.1, [0.0], -0.1)
+
+
+@pytest.mark.parametrize("velocity", [-0.7, 0.7])
+def test_advection_converges_to_shifted_cell_averages_and_conserves_mean(velocity):
+    times = np.array([0.0, 0.031, 0.23])
+    errors = []
+    for cells in (32, 64, 128):
+        x = np.arange(cells) / cells
+        mode_amplitude = np.sinc(1.0 / cells)
+        initial = 0.25 + mode_amplitude * np.sin(2.0 * np.pi * x)
+        exact = 0.25 + mode_amplitude * np.sin(
+            2.0 * np.pi * (x - velocity * times[:, None])
+        )
+        solution = solve_advection(initial, 1.0 / cells, times, velocity)
+        assert solution.dtype == np.float64
+        np.testing.assert_array_equal(solution[0], initial)
+        np.testing.assert_allclose(solution.mean(axis=1), initial.mean(), atol=1e-14, rtol=0)
+        assert solution.min() >= initial.min() - 1e-14
+        assert solution.max() <= initial.max() + 1e-14
+        errors.append(np.mean(np.abs(solution[-1] - exact[-1])))
+    assert errors[0] / errors[1] > 3.0
+    assert errors[1] / errors[2] > 3.0
+
+
+def test_advection_zero_velocity_keeps_piecewise_constant_data():
+    initial = np.array([1.0, 1.0, -1.0, -1.0], dtype=np.float32)
+    result = solve_advection(initial, 0.25, [0, 1, 2], 0)
+    assert result.dtype == np.float64
+    np.testing.assert_array_equal(result, np.tile(initial, (3, 1)))
+
+
+@pytest.mark.parametrize("nodes", [31, 32])
+def test_wave_evolves_fourier_modes_and_spatial_mean(nodes):
+    x = np.arange(nodes) / nodes
+    times = np.array([0.0, 0.1, 0.19, 0.4])
+    wave_speed = 0.8
+    displacement_mode = np.sin(2 * np.pi * x)
+    velocity_mode = np.cos(4 * np.pi * x)
+    initial_displacement = 0.2 + displacement_mode
+    initial_velocity = -0.3 + velocity_mode
+    omega = 2 * np.pi * wave_speed
+    exact = (
+        0.2 - 0.3 * times[:, None]
+        + np.cos(omega * times[:, None]) * displacement_mode
+        + np.sin(2 * omega * times[:, None]) / (2 * omega) * velocity_mode
+    )
+    solution = solve_wave(initial_displacement, initial_velocity, 1.0 / nodes, times, wave_speed)
+    assert solution.dtype == np.float64
+    np.testing.assert_array_equal(solution[0], initial_displacement)
+    np.testing.assert_allclose(solution, exact, atol=1e-14, rtol=0)
+
+
+def test_wave_rejects_mismatched_velocity_and_handles_zero_wave_speed():
+    initial = [1.0, 2.0, 3.0]
+    with pytest.raises(ValueError, match="same shape"):
+        solve_wave(initial, [1.0, 2.0, 3.0, 4.0], 0.2, [0.0], 1.2)
+    result = solve_wave(initial, [0.0, 1.5, -0.5], 0.2, [0.0, 2.0], 0.0)
+    np.testing.assert_array_equal(result, [initial, [1.0, 5.0, 2.0]])
