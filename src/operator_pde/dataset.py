@@ -11,8 +11,10 @@ import h5py
 import numpy as np
 
 from . import __version__
-from .one_d import solve_burgers, solve_heat, solve_poisson
-from .two_d import solve_darcy, solve_reaction_diffusion
+from .one_d import solve_advection, solve_burgers, solve_heat, solve_wave
+from .one_d import solve_poisson as solve_poisson_1d
+from .two_d import solve_allen_cahn, solve_darcy, solve_reaction_diffusion
+from .two_d import solve_poisson as solve_poisson_2d
 
 
 @dataclass(frozen=True)
@@ -41,10 +43,14 @@ EQUATIONS = {
     "poisson1d": Equation(("source",), 1, False, "nodes"),
     "heat1d": Equation(("initial", "diffusivity"), 1, True, "nodes"),
     "burgers1d": Equation(("initial", "viscosity"), 1, True, "cell_centers"),
+    "advection1d": Equation(("initial", "velocity"), 1, True, "cell_centers"),
+    "wave1d": Equation(("displacement", "velocity", "wave_speed"), 1, True, "nodes"),
+    "poisson2d": Equation(("source",), 2, False, "nodes"),
     "darcy2d": Equation(("permeability", "source"), 2, False, "nodes"),
     "reaction_diffusion2d": Equation(
         ("initial", "diffusivity", "reaction_rate"), 2, True, "nodes"
     ),
+    "allen_cahn2d": Equation(("initial", "diffusivity", "reaction_rate"), 2, True, "nodes"),
 }
 
 
@@ -122,23 +128,33 @@ def _sample(
     if name == "poisson1d":
         basis = _sine_modes(x, x_modes)
         source = rng.normal(size=x_modes) @ basis
-        return [source], solve_poisson(source, dx)
-    if name in ("heat1d", "burgers1d"):
+        return [source], solve_poisson_1d(source, dx)
+    if y is None:
         basis = _periodic_modes(x, x_modes)
-        if name == "burgers1d":
+        if name in ("burgers1d", "advection1d"):
             # Use cell averages of the continuous Fourier input.
             basis *= np.tile(np.sinc(np.arange(1, x_modes + 1) * dx), 2)[:, None]
         initial = rng.normal(scale=0.25) + rng.normal(scale=0.5, size=len(basis)) @ basis
         if name == "heat1d":
             diffusivity = rng.uniform(0.005, 0.05)
             return [initial, diffusivity], solve_heat(initial, dx, t, diffusivity)
-        viscosity = rng.uniform(0.001, 0.02)
-        return [initial, viscosity], solve_burgers(initial, dx, t, viscosity)
+        if name == "burgers1d":
+            viscosity = rng.uniform(0.001, 0.02)
+            return [initial, viscosity], solve_burgers(initial, dx, t, viscosity)
+        if name == "advection1d":
+            velocity = rng.uniform(0.2, 1.5) * rng.choice((-1, 1))
+            return [initial, velocity], solve_advection(initial, dx, t, velocity)
+        velocity = rng.normal(scale=0.2) + rng.normal(scale=0.5, size=len(basis)) @ basis
+        wave_speed = rng.uniform(0.5, 2.0)
+        return [initial, velocity, wave_speed], solve_wave(initial, velocity, dx, t, wave_speed)
 
     dy = y[1] - y[0]
     y_modes = min(4, (y.size - 1) // 2)
-    if name == "darcy2d":
+    if name in ("darcy2d", "poisson2d"):
         bx, by = _sine_modes(x, x_modes), _sine_modes(y, y_modes)
+        if name == "poisson2d":
+            source = by.T @ rng.normal(size=(len(by), len(bx))) @ bx
+            return [source], solve_poisson_2d(source, dx, dy)
         coefficients = rng.normal(scale=0.55, size=(len(by), len(bx)))
         permeability = np.exp(np.clip(rng.normal(scale=0.3) + by.T @ coefficients @ bx, -3, 3))
         source_coefficients = rng.normal(size=(len(by), len(bx)))
@@ -147,6 +163,13 @@ def _sample(
 
     bx, by = _periodic_modes(x, x_modes), _periodic_modes(y, y_modes)
     coefficients = rng.normal(scale=0.6, size=(len(by), len(bx)))
+    if name == "allen_cahn2d":
+        initial = np.tanh(rng.uniform(-0.35, 0.35) + by.T @ coefficients @ bx)
+        diffusivity = rng.uniform(0.001, 0.01)
+        reaction_rate = rng.uniform(0.5, 3.0)
+        result = solve_allen_cahn(initial, dx, dy, t, diffusivity, reaction_rate)
+        return [initial, diffusivity, reaction_rate], result
+
     logits = rng.uniform(-2, -0.5) + by.T @ coefficients @ bx
     initial = 1.0 / (1.0 + np.exp(-logits))
     diffusivity = rng.uniform(0.001, 0.02)

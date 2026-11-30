@@ -1,9 +1,11 @@
 """Numerical solvers on rectangular grids with spatial axes ordered as (y, x)."""
 
+from collections.abc import Callable
 from math import ceil
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
+from scipy.fft import dstn, idstn
 from scipy.sparse import coo_matrix
 from scipy.sparse.linalg import spsolve
 
@@ -33,6 +35,25 @@ def _harmonic_mean(first: FloatArray, second: FloatArray) -> FloatArray:
     lower = np.minimum(first, second)
     upper = np.maximum(first, second)
     return lower * (2.0 / (1.0 + lower / upper))
+
+
+def solve_poisson(source: ArrayLike, dx: float, dy: float) -> FloatArray:
+    """Solve -Laplacian(u) = source with zero Dirichlet data.
+
+    The nodal grid includes all four boundary edges and has shape (ny, nx).
+    The centered five-point difference operator is diagonalized by the
+    type-I discrete sine transform on the interior nodes.
+    """
+    source = _field(source, "source", 3)
+    dx, dy = _spacing(dx, dy)
+    ny, nx = source.shape
+    eigen_x = (2.0 * np.sin(np.pi * np.arange(1, nx - 1) / (2 * (nx - 1))) / dx) ** 2
+    eigen_y = (2.0 * np.sin(np.pi * np.arange(1, ny - 1) / (2 * (ny - 1))) / dy) ** 2
+    coefficients = dstn(source[1:-1, 1:-1], type=1, norm="ortho")
+    coefficients /= eigen_y[:, None] + eigen_x[None, :]
+    result = np.zeros_like(source)
+    result[1:-1, 1:-1] = idstn(coefficients, type=1, norm="ortho")
+    return result
 
 
 def solve_darcy(permeability: ArrayLike, source: ArrayLike, dx: float, dy: float) -> FloatArray:
@@ -81,6 +102,12 @@ def _logistic(state: FloatArray, reaction_time: float) -> FloatArray:
     return np.divide(state, denominator, out=np.zeros_like(state), where=denominator > 0.0)
 
 
+def _cubic_reaction(state: FloatArray, reaction_time: float) -> FloatArray:
+    decay = np.exp(-reaction_time)
+    denominator = np.hypot(state, np.sqrt(1.0 - state**2) * decay)
+    return np.divide(state, denominator, out=np.zeros_like(state), where=denominator > 0.0)
+
+
 def solve_reaction_diffusion(
     initial: ArrayLike,
     dx: float,
@@ -102,10 +129,54 @@ def solve_reaction_diffusion(
     active, each output interval is divided into equal integration steps of
     at most max_step. Decrease max_step to reduce the temporal splitting error.
     """
+    return _solve_periodic_reaction_diffusion(
+        initial, dx, dy, times, diffusivity, reaction_rate, max_step,
+        _logistic, bounds=(0, 1),
+    )
+
+
+def solve_allen_cahn(
+    initial: ArrayLike,
+    dx: float,
+    dy: float,
+    times: ArrayLike,
+    diffusivity: float,
+    reaction_rate: float,
+    *,
+    max_step: float = 0.01,
+) -> FloatArray:
+    """Solve u_t = diffusivity * Laplacian(u) + reaction_rate * (u - u**3).
+
+    The periodic grid excludes the repeated endpoint on each axis. Initial
+    values must be in [-1, 1]. Times must start at zero and increase strictly.
+    The result has shape (nt, ny, nx).
+
+    Strang splitting uses the exact pointwise cubic reaction flow and the
+    Fourier solution of the centered discrete diffusion equation. When both
+    terms are active, max_step bounds the splitting step size.
+    """
+    return _solve_periodic_reaction_diffusion(
+        initial, dx, dy, times, diffusivity, reaction_rate, max_step,
+        _cubic_reaction, bounds=(-1, 1),
+    )
+
+
+def _solve_periodic_reaction_diffusion(
+    initial: ArrayLike,
+    dx: float,
+    dy: float,
+    times: ArrayLike,
+    diffusivity: float,
+    reaction_rate: float,
+    max_step: float,
+    reaction: Callable[[FloatArray, float], FloatArray],
+    bounds: tuple[int, int],
+) -> FloatArray:
     initial = _field(initial, "initial", 2)
     dx, dy = _spacing(dx, dy)
-    if np.any((initial < 0.0) | (initial > 1.0)):
-        raise ValueError("initial must lie in [0, 1]")
+    lower, upper = bounds
+    if np.any((initial < lower) | (initial > upper)):
+        raise ValueError(f"initial must lie in [{lower}, {upper}]")
 
     times = np.asarray(times)
     if np.iscomplexobj(times):
@@ -128,7 +199,7 @@ def solve_reaction_diffusion(
     trajectory[0] = initial
     if diffusivity == 0.0:
         for index, time in enumerate(times[1:], start=1):
-            trajectory[index] = _logistic(initial, float(time) * reaction_rate)
+            trajectory[index] = reaction(initial, float(time) * reaction_rate)
         return trajectory
 
     ny, nx = initial.shape
@@ -140,7 +211,7 @@ def solve_reaction_diffusion(
         coefficients = np.fft.rfft2(initial)
         for index, time in enumerate(times[1:], start=1):
             field = np.fft.irfft2(coefficients * np.exp(-time * decay), s=initial.shape, axes=axes)
-            np.clip(field, 0.0, 1.0, out=trajectory[index])
+            np.clip(field, lower, upper, out=trajectory[index])
         return trajectory
 
     state = initial
@@ -150,11 +221,11 @@ def solve_reaction_diffusion(
         diffusion_multiplier = np.exp(-step * decay)
         half_reaction_time = (step / 2.0) * reaction_rate
         for _ in range(step_count):
-            state = _logistic(state, half_reaction_time)
+            state = reaction(state, half_reaction_time)
             coefficients = np.fft.rfft2(state) * diffusion_multiplier
             state = np.fft.irfft2(coefficients, s=initial.shape, axes=axes)
             # The discrete diffusion step preserves this range in exact arithmetic.
-            np.clip(state, 0.0, 1.0, out=state)
-            state = _logistic(state, half_reaction_time)
+            np.clip(state, lower, upper, out=state)
+            state = reaction(state, half_reaction_time)
         trajectory[index] = state
     return trajectory
